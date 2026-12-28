@@ -1,0 +1,163 @@
+#!/bin/bash
+set -e
+
+# Default installation folder, see CONTROL/preinst: a physical disk must be mounted at /media/hdd, otherwise the Ubuntu is installed
+# into the receiver's flash memory.
+CHROOT_DIR=/media/hdd/ubuntu
+VENV_DIR=/root/venv
+PLUGIN_DIR=/usr/lib/enigma2/python/Plugins/SystemPlugins/UbuntuCockpit
+
+# copy cfg file to /etc/enigma2
+if [ ! -f /etc/enigma2/ubuntucockpit.cfg ]; then
+    cp $PLUGIN_DIR/cfg/ubuntucockpit.cfg /etc/enigma2/.
+fi
+
+# read installation dir
+if [ -f /etc/enigma2/ubuntucockpit.cfg ]; then
+    read -r base_dir < /etc/enigma2/ubuntucockpit.cfg
+    CHROOT_DIR=$base_dir/ubuntu
+fi
+
+echo "Using CHROOT_DIR: $CHROOT_DIR"
+
+# Is the Ubuntu subsystem installed already? Asked before the scripts are copied: enter_chroot is one of them.
+ubuntu_installed=no
+if [ -f $CHROOT_DIR/root/enter_chroot ]; then
+    ubuntu_installed=yes
+fi
+
+# Copy the bash scripts, the .bash_profile of the Ubuntu and the library that git needs into the Ubuntu subsystem. They belong to the
+# plugin, not to the Ubuntu: this is done at every installation, also when the Ubuntu exists already (an update of the plugin), or they
+# would stay as they were. (An own .bash_profile in the Ubuntu is replaced by that of the plugin, and kept as .bash_profile.org.)
+# Each file is copied under another name and renamed then: a chroot that is open just now (a running script, git with the library
+# preloaded) goes on with the old file instead of finding it overwritten.
+deploy_file() {   # deploy_file <source> <target>
+    cp "$1" "$2.new"
+    chmod +x "$2.new"
+    mv -f "$2.new" "$2"
+}
+
+for script in $PLUGIN_DIR/root/*_chroot; do
+    deploy_file "$script" "$CHROOT_DIR/root/$(basename "$script")"
+done
+# Keep the .bash_profile that is there as .bash_profile.org, the first time only: a later installation must not replace the original
+# by the one of an earlier installation.
+if [ -f $CHROOT_DIR/root/.bash_profile ] && [ ! -e $CHROOT_DIR/root/.bash_profile.org ]; then
+    mv $CHROOT_DIR/root/.bash_profile $CHROOT_DIR/root/.bash_profile.org
+fi
+deploy_file $PLUGIN_DIR/root/.bash_profile $CHROOT_DIR/root/.bash_profile
+deploy_file $PLUGIN_DIR/lib/getrandom_stub.so $CHROOT_DIR/usr/lib/getrandom_stub.so
+
+if [ "$ubuntu_installed" = yes ]; then
+    echo "Ubuntu subsystem already exists in $CHROOT_DIR, scripts updated, skipping installation."
+    exit 0
+fi
+
+# Ensure chroot directories exist and have proper permissions
+mkdir -p $CHROOT_DIR/var/lib/dpkg/info
+mkdir -p $CHROOT_DIR/var/log/journal
+mkdir -p $CHROOT_DIR/run/systemd
+mkdir -p $CHROOT_DIR/etc/systemd/system
+
+# Disable systemd and related packages maintainer scripts BEFORE chroot and package config
+# Create systemd dummy scripts to prevent configuration issues in chroot
+for script in postinst prerm postrm preinst; do
+    echo -e '#!/bin/sh\nexit 0' > $CHROOT_DIR/var/lib/dpkg/info/systemd.$script
+    chmod +x $CHROOT_DIR/var/lib/dpkg/info/systemd.$script
+done
+
+# Also disable other systemd-related packages that might cause issues
+for pkg in systemd-dev systemd-timesyncd systemd-resolved systemd-networkd; do
+    for script in postinst prerm postrm preinst; do
+        if [ -f $CHROOT_DIR/var/lib/dpkg/info/$pkg.$script ]; then
+            echo -e '#!/bin/sh\nexit 0' > $CHROOT_DIR/var/lib/dpkg/info/$pkg.$script
+            chmod +x $CHROOT_DIR/var/lib/dpkg/info/$pkg.$script
+        fi
+    done
+done
+
+# Prevent passwd lock issues in chroot by ensuring proper file permissions
+chmod 644 $CHROOT_DIR/etc/passwd 2>/dev/null || true
+chmod 644 $CHROOT_DIR/etc/group 2>/dev/null || true
+chmod 640 $CHROOT_DIR/etc/shadow 2>/dev/null || true
+chmod 640 $CHROOT_DIR/etc/gshadow 2>/dev/null || true
+
+# Create systemd policy-rc.d to prevent service starts in chroot
+cat > $CHROOT_DIR/usr/sbin/policy-rc.d << 'EOF'
+#!/bin/sh
+exit 101
+EOF
+chmod +x $CHROOT_DIR/usr/sbin/policy-rc.d
+
+$CHROOT_DIR/root/mount_chroot
+
+echo "[*] Entering chroot and setting up Python..."
+# Set environment variables to prevent systemd issues in chroot
+export DEBIAN_FRONTEND=noninteractive
+export DEBCONF_NONINTERACTIVE_SEEN=true
+chroot "$CHROOT_DIR" env HOME=/root /bin/bash -c "
+  set -e
+  echo '[*] Updating package lists...'
+  DEBIAN_FRONTEND=noninteractive apt update
+
+  echo '[*] Installing Python, venv, pip, and build dependencies...'
+  DEBIAN_FRONTEND=noninteractive apt install -y \
+    python3 \
+    python3-venv \
+    python3-pip \
+    git \
+    vim \
+    gettext \
+    binutils
+
+  echo '[*] Creating virtualenv at $VENV_DIR ...'
+  python3 -m venv $VENV_DIR
+  echo '[✓] Python venv installed: $VENV_DIR'
+
+  # /root/.bash_profile is the one of the plugin, copied above
+  mkdir -p /root
+
+  ln -s /bin/python3 /bin/python
+"
+
+# install pylint and flake8 inside the venv
+chroot "$CHROOT_DIR" env HOME=/root /bin/bash -c "
+  source $VENV_DIR/bin/activate
+  pip install pylint flake8
+"
+
+# git
+mv $CHROOT_DIR/bin/git $CHROOT_DIR/bin/git_org
+
+tee $CHROOT_DIR/bin/git > /dev/null << 'EOF'
+#!/bin/bash
+# Only preload for git operations that need it
+# Skip for internal git commands
+if [[ "$1" != "configure" && "$1" != "" ]]; then
+    LD_PRELOAD=/usr/lib/getrandom_stub.so exec /bin/git_org "$@"
+else
+    exec /bin/git_org "$@"
+fi
+EOF
+
+chmod +x $CHROOT_DIR/bin/git
+
+# .ssh keys
+$CHROOT_DIR/root/copy_ssh_chroot
+
+# install pylint and flake8
+chroot "$CHROOT_DIR" env HOME=/root /bin/bash -c "
+  source ~/venv/bin/activate
+  pip install pylint
+  pip install flake8
+"
+
+echo "***********************************"
+echo "*          UbuntuCockpit          *"
+echo "*               by                *"
+echo "*           xcentaurix            *"
+echo "***********************************"
+echo ""
+echo "Plugin installed successfully."
+echo ""
+exit 0
